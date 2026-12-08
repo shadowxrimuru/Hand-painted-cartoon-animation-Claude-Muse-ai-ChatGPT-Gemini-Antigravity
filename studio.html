@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Hand-Painted Cartoon Animation — Studio</title>
+<style>
+  body { margin: 0; background: #1a1a1a; color: #ddd; font: 14px system-ui, sans-serif; }
+  #bar { display: flex; gap: 10px; align-items: center; padding: 8px 12px; }
+  #bar input[type=range] { flex: 1; }
+  #stage { display: block; width: 960px; max-width: 100vw; margin: 0 auto; background: #F7F0DC; }
+  #info { text-align: center; padding: 6px; color: #999; }
+  select, button { background: #333; color: #ddd; border: 1px solid #555; padding: 4px 8px; }
+</style>
+</head>
+<body>
+<div id="bar">
+  <button id="play">▶</button>
+  <input id="scrub" type="range" min="0" max="10" step="0.01" value="0">
+  <span id="clock">0.00s</span>
+  <select id="loop">
+    <option value="">scene</option>
+    <option value="emotions">loop: emotions</option>
+    <option value="views">loop: views</option>
+  </select>
+</div>
+<canvas id="stage" width="1920" height="1080"></canvas>
+<div id="info">Hand-Painted Cartoon Animation v1 — Lidi · drag the slider or press play · ?t=2.5 jumps to a time · ?loop=emotions shows a model sheet</div>
+<script src="src/config.js"></script>
+<script src="src/core.js"></script>
+<script src="src/lidi.js"></script>
+<script src="src/timeline.js"></script>
+<script src="src/sheets.js"></script>
+<!-- Your scene goes here: add <script src="src/scenes/my_video.js"></script>
+     after src/sheets.js (start from templates/SCENE_TEMPLATE.js). The
+     10-second demo scene ("Kunang-kunang") is in the complete edition. -->
+<script>
+(function () {
+  const canvas = document.getElementById('stage');
+  const ctx2d = canvas.getContext('2d');
+  setCtx(ctx2d);
+  const scrub = document.getElementById('scrub');
+  const clock = document.getElementById('clock');
+  const playBtn = document.getElementById('play');
+  const loopSel = document.getElementById('loop');
+  const params = new URLSearchParams(location.search);
+  let playing = false, raf = 0;
+
+  function drawAt(t) {
+    const t0 = performance.now();
+    let shot = -1;
+    if (loopSel.value && LOOPS[loopSel.value]) {
+      setTime(t);
+      resetFlatCount();
+      LOOPS[loopSel.value](t);
+      shot = -2; // a loop, not a shot
+    } else {
+      shot = renderAt(t);
+    }
+    const drawMs = performance.now() - t0;
+    clock.textContent = t.toFixed(2) + 's';
+    return { shot, drawMs, flatCount: flatCount() };
+  }
+  // Hooks for render.mjs (headless). All pure functions of t.
+  window.__ready = true;
+  window.__meta = { duration: PROJECT.duration, fps: PROJECT.fps, width: W, height: H, fill: PROJECT.fill };
+  window.__draw = drawAt;
+  window.__setLoop = function (name) { // switch the studio to a model-sheet loop (or '' for the scene)
+    loopSel.value = name || '';
+    loopSel.onchange();
+  };
+  window.__sheet = function (times, cols, w) {
+    const cw = w, ch = Math.round(w * H / W);
+    const rows = Math.ceil(times.length / cols);
+    const sheet = document.createElement('canvas');
+    sheet.width = cw * cols; sheet.height = ch * rows;
+    const sctx = sheet.getContext('2d');
+    times.forEach((t, i) => {
+      drawAt(t);
+      const cx = (i % cols) * cw, cy = Math.floor(i / cols) * ch;
+      sctx.drawImage(canvas, cx, cy, cw, ch);
+    });
+    return sheet.toDataURL('image/jpeg', 0.92);
+  };
+  window.__crop = function (t, x, y, w, h) {
+    drawAt(t);
+    const c = document.createElement('canvas');
+    c.width = w; c.height = h;
+    c.getContext('2d').drawImage(canvas, x, y, w, h, 0, 0, w, h);
+    return c.toDataURL('image/jpeg', 0.92);
+  };
+  window.__cropAt = function (t, wx, wy, w, h) {
+    drawAt(t);
+    const sp = screenOf(wx, wy);
+    if (!sp) return null;
+    const c = document.createElement('canvas');
+    c.width = w; c.height = h;
+    c.getContext('2d').drawImage(canvas, sp[0] - w / 2, sp[1] - h / 2, w, h, 0, 0, w, h);
+    return c.toDataURL('image/jpeg', 0.92);
+  };
+  // __sheetCrop(times, cols, w, crop, cropAt): contact sheet of CROPPED
+  // cells. crop = [x,y,cw,ch] frame pixels; cropAt = [wx,wy,cw,ch] world
+  // point (follows the camera). Returns a Promise<dataURL>.
+  window.__sheetCrop = async function (times, cols, w, crop, cropAt) {
+    const cw = w, ch = Math.round(w * (crop ? crop[3] / crop[2] : cropAt[3] / cropAt[2]));
+    const rows = Math.ceil(times.length / cols);
+    const sheet = document.createElement('canvas');
+    sheet.width = cw * cols; sheet.height = ch * rows;
+    const sctx = sheet.getContext('2d');
+    for (let i = 0; i < times.length; i++) {
+      const url = crop
+        ? window.__crop(times[i], crop[0], crop[1], crop[2], crop[3])
+        : window.__cropAt(times[i], cropAt[0], cropAt[1], cropAt[2], cropAt[3]);
+      if (!url) return null;
+      const img = new Image();
+      await new Promise(res => { img.onload = res; img.src = url; });
+      sctx.drawImage(img, (i % cols) * cw, Math.floor(i / cols) * ch, cw, ch);
+    }
+    return sheet.toDataURL('image/jpeg', 0.92);
+  };
+
+  function tick(now) {
+    if (!playing) return;
+    let t = parseFloat(scrub.value) + 1 / 60;
+    if (loopSel.value && LOOPS[loopSel.value]) {
+      const len = LOOPS[loopSel.value].len || 4;
+      t = t % len;
+    } else if (t >= PROJECT.duration) { t = PROJECT.duration; setPlaying(false); }
+    scrub.value = t;
+    drawAt(t);
+    raf = requestAnimationFrame(tick);
+  }
+  function setPlaying(p) {
+    playing = p;
+    playBtn.textContent = p ? '⏸' : '▶';
+    if (p) raf = requestAnimationFrame(tick); else cancelAnimationFrame(raf);
+  }
+  playBtn.onclick = () => setPlaying(!playing);
+  scrub.oninput = () => { setPlaying(false); drawAt(parseFloat(scrub.value)); };
+  loopSel.onchange = () => {
+    setPlaying(false);
+    scrub.max = (loopSel.value && LOOPS[loopSel.value]) ? (LOOPS[loopSel.value].len || 4) : PROJECT.duration;
+    scrub.value = 0;
+    drawAt(0);
+  };
+  // ?t=2.5 jumps to a time, ?loop=emotions shows a loop
+  if (params.get('loop') && LOOPS[params.get('loop')]) {
+    loopSel.value = params.get('loop');
+    loopSel.onchange();
+  }
+  const t0 = parseFloat(params.get('t') || '0');
+  scrub.max = PROJECT.duration;
+  scrub.value = Math.min(t0, PROJECT.duration);
+  drawAt(parseFloat(scrub.value));
+})();
+</script>
+</body>
+</html>
